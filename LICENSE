@@ -1,0 +1,22 @@
+Copyright (c) 2018-2019 Maria Aslam. All rights reserved.
+
+This repository is made publicly visible solely so that it can be reviewed
+(for example, by prospective employers, academic supervisors and admission
+committees). No license is granted.
+
+Without prior written permission from the copyright holder, you may NOT:
+  - copy, reproduce, or redistribute this code or any part of it;
+  - modify it or create derivative works from it;
+  - use it, in whole or in part, in any academic, commercial, or other project;
+  - include it in any publication, thesis, or software.
+
+Viewing the source code on the hosting platform for evaluation purposes is
+permitted. To request permission for any other use, contact the author.
+
+Portions of src/fem (Node, Element, Edge, Triangle, GAdapter) are based on the
+FEDomain finite-element framework provided by Dr. Omer Riaz (Associate Professor
+and research supervisor, The Islamia University of Bahawalpur) and remain subject
+to his rights.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED.

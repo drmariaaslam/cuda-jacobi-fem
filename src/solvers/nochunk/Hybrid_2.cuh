@@ -1,0 +1,290 @@
+////////////////////////////////////////////////////////////////////////////////
+//---results Jacobi Kernels         //--- Maria Aslam       27-March,2019
+//
+////////////////////////////////////////////////////////////////////////////////
+// #pragma once
+#include "cuda_runtime_api.h"
+#include "device_launch_parameters.h"
+#include "cuda_check.h"
+#include <math.h>
+#include<iostream>
+#include<omp.h>
+#include<thrust/device_vector.h>
+#include<thrust/host_vector.h>
+#include <cooperative_groups.h>
+#include"Hybrid_1.cuh"
+
+///////////////////////////////////////////////////////////////////////////////////////
+//-- 1. CyclicJacobiWithoutSync-------
+///////////////////////////////////////////////////////////////////////////////////////
+__global__ void CyclicJacobiWithoutAtomicAdd(JacobiStruct js)
+{
+	extern __shared__ double buffer[];
+	double *s_norm_dist = &buffer[0];
+	double *s_norm_res = &buffer[blockDim.x ];
+	double r;
+	unsigned int  tid = threadIdx.x;
+	unsigned int size=js.size,id = threadIdx.x + blockIdx.x*blockDim.x;
+	if (id<size)
+	{
+		r = js.device_loadVect[id]-js.AX[id];
+		js.device_X[id]+=js.device_diag[id]*r;
+	s_norm_res[tid]=r*r;
+	s_norm_dist[tid]=js.device_X[id]*js.device_X[id];
+	__syncthreads();
+	//----do reduction in shared memory-----------------
+	for (unsigned int s = 1; s < blockDim.x; s *= 2)
+	{
+		if (tid % (s * 2) == 0 && (tid + s < blockDim.x))
+		{
+			s_norm_dist[tid] += s_norm_dist[tid + s];
+			s_norm_res[tid] += s_norm_res[tid + s];
+		}
+		__syncthreads();
+	}
+	if (tid == 0)
+	{
+		js.g_norm_res_vect[blockIdx.x]=*s_norm_res;
+		js.g_norm_dist_vect[blockIdx.x]=*s_norm_dist;
+	}
+	}
+	else
+	{
+		s_norm_res[tid]=0;
+		s_norm_dist[tid]=0;
+	}
+
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////
+//--2. Hybrid_2()-------
+//--@input:device_rowptr,device_col,device_val,device_diag,device_loadVect,device_X,device_tempX,y
+//--@output:js.error,js.iteration,js.g_norm_res,js.g_norm_dist
+//------------------------------------------------------------------------------------------
+//..Hybrid kernels:SPMV & CyclicJacobiWithoutSync:
+//---------------------
+////////////////////////////////////////////////////////////////////////////////////////////////////////
+void Hybrid_2(string fp,JacobiStruct js,unsigned int Block_Count,unsigned int totalNodes, std::vector<unsigned int>row_ptr, std::vector<unsigned int>col_ind, std::vector<double>value_vector, std::vector<double>diag_vect,std::vector<double>load_vect,ofstream& myfile)
+{
+	double total,total_time,start,end_time,init_time,Jacobi_kerneltime=0.0,SpMVtime=0.0,DtoH,extratime;
+	total=start=omp_get_wtime();
+	cudaDeviceReset();
+	js.size = totalNodes;
+	thrust::device_vector<unsigned int>device_row = row_ptr;
+	thrust::device_vector<unsigned int>device_col = col_ind;
+	thrust::device_vector<double>device_value = value_vector;
+	thrust::device_vector<double>device_diag = diag_vect;
+	thrust::device_vector<double>device_loadVect = load_vect;
+	thrust::device_vector<double>device_X(totalNodes,0.0);
+	thrust::device_vector<double>device_AX(totalNodes,0.0);
+	thrust::device_vector<double>device_r(totalNodes,0.0);
+	js.device_rowptr = thrust::raw_pointer_cast(device_row.data());
+	js.device_col = thrust::raw_pointer_cast(device_col.data());
+	js.device_val = thrust::raw_pointer_cast(device_value.data());
+	js.device_diag = thrust::raw_pointer_cast(device_diag.data());
+	js.device_loadVect = thrust::raw_pointer_cast(device_loadVect.data());
+	js.device_X = thrust::raw_pointer_cast(device_X.data());
+	js.AX=thrust::raw_pointer_cast(device_AX.data());
+	js.residual=thrust::raw_pointer_cast(device_r.data());
+	int  MaxThreadsPerBlock=1024;
+	unsigned int ThreadsPerBlock,Total_Blocks;
+	double blocks_rem=0;
+	if(totalNodes<=MaxThreadsPerBlock)
+	{
+		ThreadsPerBlock=totalNodes;
+		Total_Blocks=js.chunk=1;
+	}
+	else
+	{
+		ThreadsPerBlock=MaxThreadsPerBlock;
+		blocks_rem=totalNodes/(double)MaxThreadsPerBlock;
+		Total_Blocks=ceil(blocks_rem);
+			js.chunk=1;
+	}
+	double *h_norm_res=(double*)malloc(Total_Blocks*sizeof(double)),*h_norm_dist=(double*)malloc(Total_Blocks*sizeof(double));
+	thrust::device_vector<double>device_g_norm_res(Total_Blocks,0.0);
+	thrust::device_vector<double>device_g_norm_dist(Total_Blocks,0.0);
+	js.g_norm_res_vect=thrust::raw_pointer_cast(device_g_norm_res.data());
+	js.g_norm_dist_vect=thrust::raw_pointer_cast(device_g_norm_dist.data());
+	int sMemSize=3*sizeof(double)*ThreadsPerBlock;
+	//------------------------------------------------------------------------------
+	printf("\n CUDA kernel launch with %d blocks of %d threads ,chunk:%d\n",Total_Blocks, ThreadsPerBlock,js.chunk);
+	end_time=omp_get_wtime();
+	init_time=end_time-start;
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	//----Jacbi Iterative solver code for GPUs-----------------
+	/////////////////////////////////////////////////////////////////////////////////////////////////////
+	unsigned int k=0;double error,norm_res,norm_dist;
+	do{
+		norm_res=norm_dist=error=0;
+		start=omp_get_wtime();
+		SpMV<<<Total_Blocks,ThreadsPerBlock>>>(js);
+		checkCudaErrors(cudaDeviceSynchronize());
+		end_time=omp_get_wtime();
+		SpMVtime+=end_time-start;
+		start=omp_get_wtime();
+		CyclicJacobiWithoutAtomicAdd<<<Total_Blocks,ThreadsPerBlock,sMemSize>>>(js);
+		checkCudaErrors(cudaDeviceSynchronize());
+		end_time=omp_get_wtime();
+		Jacobi_kerneltime+=end_time-start;
+		start=omp_get_wtime();
+		cudaMemcpy(h_norm_res,js.g_norm_res_vect,(Total_Blocks*sizeof(double)),cudaMemcpyDeviceToHost);
+		cudaMemcpy(h_norm_dist,js.g_norm_dist_vect,(Total_Blocks*sizeof(double)),cudaMemcpyDeviceToHost);
+		end_time=omp_get_wtime();
+		DtoH+=end_time-start;
+		start=omp_get_wtime();
+		for(unsigned int i=0;i<Total_Blocks;i++)
+		{
+			norm_res+=h_norm_res[i];
+			norm_dist+=h_norm_dist[i];
+		}
+		end_time=omp_get_wtime();
+		extratime+=end_time-start;
+		error=sqrt(norm_res/norm_dist);
+
+
+		k++;
+	}	while (k<TOTAL_ITERATIONS && error>10E-6);
+	printf("\nk:%d norm_res:%f norm_dist:%f error:%e :\n",k,norm_res,norm_dist,error);
+	end_time=omp_get_wtime();
+	total_time=end_time-total;
+	//printf("Hybrid_2 GPU  SpMVtime :%f   Jacbo time, :%f   D TO host:%f ,extra time:%f total_time:%f\n", SpMVtime,Jacobi_kerneltime,DtoH,extratime,total_time);
+	hfile.open("results/2.Hybrid_2_nochunk.csv", std::ios::app);
+	hfile<< fp << "," <<ThreadsPerBlock<<","<<Total_Blocks<<","<<js.chunk<<","<<init_time<<","<<SpMVtime;
+	hfile<<","<<Jacobi_kerneltime<<","<<DtoH<<","<<extratime<<","<<total_time<<","<<k<<","<<norm_res<<","<<norm_dist<<","<<error<<endl;
+	hfile.close();
+	myfile<<","<<ThreadsPerBlock<<","<<Total_Blocks<<","<<js.chunk<<","<<init_time<<","<<SpMVtime<<",";
+	myfile<<Jacobi_kerneltime<<","<<DtoH<<","<<extratime<<","<<total_time<<","<<k<<","<<norm_res<<","<<norm_dist<<","<<error;
+
+}
+///////////////////////////////////////////////////////////////////////////////////////
+//-- 1. CyclicJacobiWithoutSync-------
+///////////////////////////////////////////////////////////////////////////////////////
+__global__ void CyclicJacobiWithoutButterfly(JacobiStruct js)
+{
+	__shared__  double norm_res_blk,norm_dist_blk;
+	double r;
+	unsigned int  tid = threadIdx.x;
+	unsigned int size=js.size,id = threadIdx.x + blockIdx.x*blockDim.x;
+	if(id<size)
+{
+	norm_res_blk = norm_dist_blk=0.0;
+	r = js.device_loadVect[id]-js.AX[id];
+	js.device_X[id]= js.device_X[id]+js.device_diag[id]*r;
+	atomicAdd_block(&norm_res_blk,r*r);
+	atomicAdd_block(&norm_dist_blk,js.device_X[id]*js.device_X[id]);
+	__syncthreads();
+	if (tid == 0)
+	{
+		js.g_norm_res_vect[blockIdx.x]=norm_res_blk;
+		js.g_norm_dist_vect[blockIdx.x]=norm_dist_blk;
+	}
+}
+else{
+norm_res_blk=0;
+norm_dist_blk=0;
+}
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////
+//--3. Hybrid_2.1()-------
+//--@input:device_rowptr,device_col,device_val,device_diag,device_loadVect,device_X,device_tempX,y
+//--@output:js.error,js.iteration,js.g_norm_res,js.g_norm_dist
+//------------------------------------------------------------------------------------------
+//..Hybrid kernels:SPMV & CyclicJacobiWithoutSync:
+//---------------------
+////////////////////////////////////////////////////////////////////////////////////////////////////////
+void Hybrid_2_1(string fp,JacobiStruct js,unsigned int Block_Count,unsigned int totalNodes, std::vector<unsigned int>row_ptr, std::vector<unsigned int>col_ind, std::vector<double>value_vector, std::vector<double>diag_vect,std::vector<double>load_vect,ofstream& myfile)
+{
+	double total,total_time,start,end_time,init_time,Jacobi_kerneltime=0.0,SpMVtime=0.0,DtoH,extratime;
+	total=start=omp_get_wtime();
+	cudaDeviceReset();
+	js.size = totalNodes;
+	thrust::device_vector<unsigned int>device_row = row_ptr;
+	thrust::device_vector<unsigned int>device_col = col_ind;
+	thrust::device_vector<double>device_value = value_vector;
+	thrust::device_vector<double>device_diag = diag_vect;
+	thrust::device_vector<double>device_loadVect = load_vect;
+	thrust::device_vector<double>device_X(totalNodes,0.0);
+	thrust::device_vector<double>device_AX(totalNodes,0.0);
+	js.device_rowptr = thrust::raw_pointer_cast(device_row.data());
+	js.device_col = thrust::raw_pointer_cast(device_col.data());
+	js.device_val = thrust::raw_pointer_cast(device_value.data());
+	js.device_diag = thrust::raw_pointer_cast(device_diag.data());
+	js.device_loadVect = thrust::raw_pointer_cast(device_loadVect.data());
+	js.device_X = thrust::raw_pointer_cast(device_X.data());
+	js.AX=thrust::raw_pointer_cast(device_AX.data());
+	int  MaxThreadsPerBlock=1024;
+	unsigned int ThreadsPerBlock,Total_Blocks;
+	double blocks_rem=0;
+	if(totalNodes<=MaxThreadsPerBlock)
+	{
+		ThreadsPerBlock=totalNodes;
+		Total_Blocks=js.chunk=1;
+	}
+	else
+	{
+		ThreadsPerBlock=MaxThreadsPerBlock;
+		blocks_rem=totalNodes/(double)MaxThreadsPerBlock;
+		Total_Blocks=ceil(blocks_rem);
+			js.chunk=1;
+	}
+	double *h_norm_res=(double*)malloc(Total_Blocks*sizeof(double));
+	double *h_norm_dist=(double*)malloc(Total_Blocks*sizeof(double));
+
+	thrust::device_vector<double>device_g_norm_res(Total_Blocks,0.0);
+	thrust::device_vector<double>device_g_norm_dist(Total_Blocks,0.0);
+	js.g_norm_res_vect=thrust::raw_pointer_cast(device_g_norm_res.data());
+	js.g_norm_dist_vect=thrust::raw_pointer_cast(device_g_norm_dist.data());
+	//int sMemSize=3*sizeof(double)*ThreadsPerBlock;
+	//------------------------------------------------------------------------------
+	 printf("\n CUDA kernel launch with %d blocks of %d threads ,chunk:%d\n",Total_Blocks, ThreadsPerBlock,js.chunk);
+	end_time=omp_get_wtime();
+	init_time=end_time-start;
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	//----Jacbi Iterative solver code for GPUs-----------------
+	/////////////////////////////////////////////////////////////////////////////////////////////////////
+	unsigned int k=0;double error,norm_res,norm_dist;
+	do{
+		norm_res=norm_dist=error=0;
+
+		start=omp_get_wtime();
+		SpMV<<<Total_Blocks,ThreadsPerBlock>>>(js);
+		checkCudaErrors(cudaDeviceSynchronize());
+		end_time=omp_get_wtime();
+		SpMVtime+=end_time-start;
+		start=omp_get_wtime();
+		CyclicJacobiWithoutButterfly<<<Total_Blocks,ThreadsPerBlock>>>(js);
+		checkCudaErrors(cudaDeviceSynchronize());
+		end_time=omp_get_wtime();
+		Jacobi_kerneltime+=end_time-start;
+		start=omp_get_wtime();
+		cudaMemcpy(h_norm_res,js.g_norm_res_vect,(Total_Blocks*sizeof(double)),cudaMemcpyDeviceToHost);
+		cudaMemcpy(h_norm_dist,js.g_norm_dist_vect,(Total_Blocks*sizeof(double)),cudaMemcpyDeviceToHost);
+		end_time=omp_get_wtime();
+		DtoH+=end_time-start;
+		start=omp_get_wtime();
+		for(unsigned int i=0;i<Total_Blocks;i++)
+		{
+			norm_res+=h_norm_res[i];
+			norm_dist+=h_norm_dist[i];
+		}
+		end_time=omp_get_wtime();
+		extratime+=end_time-start;
+		error=sqrt(norm_res/norm_dist);
+
+
+		k++;
+	}	while (k<TOTAL_ITERATIONS && error>10E-6);
+	printf("\nk:%d norm_res:%e norm_dist:%e error:%e :\n",k,norm_res,norm_dist,error);
+	end_time=omp_get_wtime();
+	total_time=end_time-total;
+	//printf("Hybrid_2.1 GPU  SpMVtime :%f   Jacbo time, :%f   D TO host:%f ,extra time:%f\n", SpMVtime,Jacobi_kerneltime,DtoH,extratime);
+	hfile.open("results/3.Hybrid_2.1_nochunk.csv", std::ios::app);
+	hfile<< fp << "," <<ThreadsPerBlock<<","<<Total_Blocks<<","<<js.chunk<<","<<init_time<<","<<SpMVtime;
+	hfile<<","<<Jacobi_kerneltime<<","<<DtoH<<","<<extratime<<","<<total_time<<","<<k<<","<<norm_res<<","<<norm_dist<<","<<error<<endl;
+	hfile.close();
+	myfile<<","<<ThreadsPerBlock<<","<<Total_Blocks<<","<<js.chunk<<","<<init_time<<","<<SpMVtime<<",";
+	myfile<<Jacobi_kerneltime<<","<<DtoH<<","<<extratime<<","<<total_time<<","<<k<<","<<norm_res<<","<<norm_dist<<","<<error;
+
+}

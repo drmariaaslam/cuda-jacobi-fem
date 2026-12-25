@@ -1,0 +1,12 @@
+bin/
+*.o
+*.d
+results.csv
+__pycache__/
+.vscode/
+.idea/
+
+# Per-solver detail logs written by the solvers at run time
+results/*.csv
+cyclic/
+block/

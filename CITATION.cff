@@ -1,0 +1,35 @@
+cff-version: 1.2.0
+message: "If you refer to this work, please cite the paper below."
+title: "GPU-Accelerated Jacobi Solver for Finite Element Systems (CUDA + OpenMP)"
+type: software
+authors:
+  - family-names: Aslam
+    given-names: Maria
+    affiliation: "The Islamia University of Bahawalpur"
+license-url: "LICENSE"
+keywords:
+  - CUDA
+  - GPU computing
+  - finite element method
+  - Jacobi iterative solver
+  - sparse matrix (CSR)
+  - OpenMP
+  - cooperative groups
+preferred-citation:
+  type: article
+  title: "Performance Comparison of GPU-Based Jacobi Solvers Using CUDA Provided Synchronization Methods"
+  authors:
+    - family-names: Aslam
+      given-names: Maria
+    - family-names: Riaz
+      given-names: Omer
+    - family-names: Mumtaz
+      given-names: S.
+    - family-names: Asif
+      given-names: A. D.
+  journal: "IEEE Access"
+  volume: 8
+  start: 31792
+  end: 31812
+  year: 2020
+  doi: "10.1109/ACCESS.2020.2973669"
